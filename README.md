@@ -95,6 +95,14 @@ Instagram, X, Reddit, Pinterest, Spotify, SoundCloud та інших сайті�
   Spotify API, створіть власний застосунок на developer.spotify.com і вкажіть
   `spotify_client_id` і `spotify_client_secret` у `.config`.
 
+- **Музика чи відео.** Посилання music.youtube.com, Spotify, SoundCloud тощо
+  завжди надсилаються як аудіо. Звичайне посилання YouTube на автоматичний
+  трек каналу «Виконавець - Topic» (пісня на статичній обкладинці) теж
+  надсилається як аудіо; кліпи лишаються відео. Вимикається `.vdlset`/`.config`
+  параметром `auto_music`. В аудіо вказано назву й виконавця: теги YouTube
+  Music, «Виконавець - Назва» з назви відео (без «Official Video» тощо) або
+  дані сторінки Spotify.
+
 ## Ефемерні відповіді в групах
 
 Bot API 10.2 дав ботам ефемерні повідомлення: бот надсилає їх у групу, але

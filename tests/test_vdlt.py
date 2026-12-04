@@ -966,5 +966,66 @@ class SpotifyTests(unittest.IsolatedAsyncioTestCase):
         module._run_spotdl_sync.assert_not_called()
 
 
+class MusicDetectionTests(unittest.TestCase):
+    def test_youtube_music_link_keeps_its_host(self):
+        url = vdlt._normalize_youtube_url(
+            "https://music.youtube.com/watch?v=lSem5UCAkDc&si=abc"
+        )
+        self.assertEqual(url, "https://music.youtube.com/watch?v=lSem5UCAkDc")
+        self.assertTrue(vdlt._is_music_url(url))
+        self.assertTrue(vdlt._is_youtube_url(url))
+        self.assertEqual(
+            vdlt._normalize_youtube_url("https://youtube.com/watch?v=x&si=1"),
+            "https://www.youtube.com/watch?v=x",
+        )
+
+    def test_clean_audio_tags(self):
+        self.assertEqual(
+            vdlt._clean_audio_tags("Song - Remastered", "QARPA - Topic", "Album"),
+            ("Song - Remastered", "QARPA"),
+        )
+        self.assertEqual(
+            vdlt._clean_audio_tags("Rick Astley - Never Gonna Give You Up (Official Music Video)", "RickAstleyVEVO"),
+            ("Never Gonna Give You Up", "Rick Astley"),
+        )
+        self.assertEqual(vdlt._clean_audio_tags("Just a title", "Channel"), ("Just a title", "Channel"))
+
+    def test_topic_channel_is_detected_as_music(self):
+        module = object.__new__(vdlt.VideoDownloaderMod)
+        responses = {"QARPA - Topic": True, "Some Vlogger": False}
+        for author, expected in responses.items():
+            module._music_probe_cache = {}
+            fake = types.SimpleNamespace(
+                status_code=200, json=lambda author=author: {"author_name": author}
+            )
+            with unittest.mock.patch.object(vdlt, "_safe_requests_get", return_value=fake):
+                self.assertEqual(
+                    module._is_youtube_music_track_sync("https://www.youtube.com/watch?v=x"),
+                    expected,
+                )
+        with unittest.mock.patch.object(vdlt, "_safe_requests_get") as probe:
+            self.assertFalse(module._is_youtube_music_track_sync("https://vimeo.com/1"))
+            self.assertFalse(module._is_youtube_music_track_sync(
+                "https://www.youtube.com/watch?v=x&list=PL1"
+            ))
+            probe.assert_not_called()
+
+    def test_audio_attribute_prefers_known_tags(self):
+        class Attr:
+            def __init__(self, **kwargs):
+                self.__dict__.update(kwargs)
+
+        vdlt.sys.modules["telethon.tl.types"].DocumentAttributeAudio = Attr
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "media_cli_abc.mp3")
+            pathlib.Path(path).write_bytes(b"x")
+            with unittest.mock.patch.object(vdlt.shutil, "which", return_value=None):
+                attr = vdlt._telegram_audio_attribute(path, "Never Gonna", "Rick Astley")
+                self.assertEqual((attr.title, attr.performer), ("Never Gonna", "Rick Astley"))
+                module = object.__new__(vdlt.VideoDownloaderMod)
+                module._tag_audio([path], "T", "P")
+                self.assertEqual(module._audio_tags[os.path.abspath(path)], ("T", "P"))
+
+
 if __name__ == "__main__":
     unittest.main()

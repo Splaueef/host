@@ -1,4 +1,4 @@
-__version__ = (7, 3, 4)
+__version__ = (7, 3, 5)
 VERSION = ".".join(map(str, __version__))
 
 import os
@@ -848,6 +848,70 @@ def _rotation_filter_from_stream(stream: dict) -> str | None:
     }.get(rotation)
 
 
+_TITLE_NOISE_RE = re.compile(
+    r"\s*[\(\[](?:official\s+)?(?:music\s+|lyrics?\s+|audio\s+|hd\s+|4k\s+)*"
+    r"(?:video|audio|lyrics?|visuali[sz]er|clip|кліп|відео|аудіо)[^\)\]]*[\)\]]",
+    re.I,
+)
+
+
+def _clean_audio_tags(title: str, artist: str, album: str = "") -> tuple[str, str]:
+    """Turn uploader-style tags into a track title and performer.
+
+    YouTube Music tracks come with proper artist/album tags.  Ordinary uploads
+    only have the video title (``Artist - Song (Official Video)``) and the
+    channel name, so the title is split and the video noise dropped.
+    """
+    title = (title or "").strip()
+    artist = re.sub(r"\s+-\s+Topic$", "", (artist or "").strip())
+    if not album and " - " in title:
+        head, tail = title.split(" - ", 1)
+        if head.strip() and tail.strip():
+            artist, title = head.strip(), tail.strip()
+    title = _TITLE_NOISE_RE.sub("", title).strip() or title
+    return title[:256], artist[:256]
+
+
+def _telegram_audio_attribute(path: str, title: str = "", performer: str = ""):
+    """Title, performer and duration for Telegram's music player.
+
+    Telethon reads tags only with the optional hachoir package; without it the
+    track shows up as its file name.  ``title``/``performer`` (e.g. from the
+    Spotify page) take precedence over the file's own tags.
+    """
+    if _file_type(path) != "audio":
+        return None
+    tags: dict = {}
+    duration = 0
+    if shutil.which("ffprobe"):
+        with contextlib.suppress(Exception):
+            probe = subprocess.run(
+                ["ffprobe", "-v", "error", "-show_format", "-of", "json", path],
+                capture_output=True, text=True, timeout=20,
+            )
+            if probe.returncode == 0:
+                fmt = json.loads(probe.stdout).get("format") or {}
+                tags = {str(k).lower(): str(v) for k, v in (fmt.get("tags") or {}).items()}
+                duration = int(float(fmt.get("duration") or 0))
+    if title or performer:
+        clean_title, clean_artist = (title or "").strip(), (performer or "").strip()
+    else:
+        clean_title, clean_artist = _clean_audio_tags(
+            tags.get("title", ""), tags.get("artist") or tags.get("album_artist", ""),
+            tags.get("album", ""),
+        )
+    if not clean_title:
+        clean_title = os.path.splitext(os.path.basename(path))[0]
+    try:
+        from telethon.tl.types import DocumentAttributeAudio
+    except ImportError:
+        return None
+    return DocumentAttributeAudio(
+        duration=max(0, duration), title=clean_title or None,
+        performer=clean_artist or None,
+    )
+
+
 def _telegram_video_attribute(path: str):
     """Probe the downloaded file and describe its displayed frame to Telegram.
 
@@ -969,7 +1033,13 @@ def _normalize_youtube_url(url: str) -> str:
             if "list" in params:
                 clean["list"] = params["list"]
             if clean:
-                return f"https://www.youtube.com/watch?{urlencode(clean)}"
+                # Keep YouTube Music links on their host: that is how the
+                # module knows to send them as audio.
+                site = (
+                    "music.youtube.com" if _hostname_matches(host, "music.youtube.com")
+                    else "www.youtube.com"
+                )
+                return f"https://{site}/watch?{urlencode(clean)}"
     except Exception:
         pass
     return url
@@ -1205,6 +1275,11 @@ class VideoDownloaderMod(loader.Module):
             loader.ConfigValue("firefox_profile", FIREFOX_PROFILE, "Firefox profile для оновлення cookies"),
             loader.ConfigValue("browser_user", "", "Користувач Firefox (порожньо = поточний)"),
             loader.ConfigValue("yt_cookies_mode",   "auto", "Cookies: auto/always/never. auto = файл cookies, потім Firefox fallback"),
+            loader.ConfigValue(
+                "auto_music", True,
+                "Надсилати як музику треки YouTube з автоматичних каналів «Виконавець - Topic»",
+                validator=loader.validators.Boolean(),
+            ),
             loader.ConfigValue("songlink_enabled",  True, "Шукати альтернативні музичні платформи через song.link"),
             loader.ConfigValue(
                 "spotify_client_id", "",
@@ -1227,6 +1302,8 @@ class VideoDownloaderMod(loader.Module):
             loader.ConfigValue("source_link", False, "Додавати в підпис посилання на джерело"),
         )
         self._stats = _empty_stats()
+        self._audio_tags: dict[str, tuple[str, str]] = {}
+        self._music_probe_cache: dict[str, bool] = {}
         self._last_dl: float = 0.0
         self._last_dl_by: dict = {}
         self._queue: asyncio.Queue | None = None
@@ -1692,7 +1769,10 @@ class VideoDownloaderMod(loader.Module):
         if fmt not in {"mp3", "m4a", "wav", "opus", "flac", "aac"}:
             fmt = "mp3"
         quality = "0" if fmt == "flac" else "192"
-        return [{"key": "FFmpegExtractAudio", "preferredcodec": fmt, "preferredquality": quality}]
+        return [
+            {"key": "FFmpegExtractAudio", "preferredcodec": fmt, "preferredquality": quality},
+            {"key": "FFmpegMetadata", "add_metadata": True},
+        ]
 
     def _fast_ytdlp_opts(self) -> dict:
         fragments = self._fragment_workers_count()
@@ -2922,7 +3002,10 @@ class VideoDownloaderMod(loader.Module):
                 "--format", selector,
             ]
             if audio:
-                dl_cmd += ["--extract-audio", "--audio-format", self.config.get("audio_format", "mp3")]
+                dl_cmd += [
+                    "--extract-audio", "--audio-format", self.config.get("audio_format", "mp3"),
+                    "--embed-metadata",
+                ]
             else:
                 # Remux split streams instead of transcoding every non-MP4
                 # selection.  The final compatibility pass already probes the
@@ -3349,6 +3432,7 @@ class VideoDownloaderMod(loader.Module):
             )
             if result:
                 # AUTH_REQUIRED/TOO_LARGE would be the same for the next query.
+                self._tag_audio(result, title, artist)
                 return result
         return None
 
@@ -3369,6 +3453,10 @@ class VideoDownloaderMod(loader.Module):
         if result == "AUTH_REQUIRED":
             auth_required = True
         elif result:
+            if isinstance(result, list) and "/track/" in urlsplit(url).path.lower():
+                info = await utils.run_sync(self._spotify_public_info_sync, url)
+                if info:
+                    self._tag_audio(result, info["title"], info["artist"])
             return result
 
         path = urlsplit(url).path.lower()
@@ -3712,26 +3800,40 @@ class VideoDownloaderMod(loader.Module):
             return []
         return list(result) if isinstance(result, (list, tuple)) else [result]
 
+    async def _media_attribute(self, path: str):
+        if _file_type(path) == "audio":
+            title, performer = self.__dict__.setdefault("_audio_tags", {}).pop(os.path.abspath(path), ("", ""))
+            return await utils.run_sync(
+                _telegram_audio_attribute, path, title, performer
+            )
+        return await utils.run_sync(_telegram_video_attribute, path)
+
+    def _tag_audio(self, paths, title: str, performer: str):
+        """Remember the real title/performer of downloaded audio files."""
+        for path in paths if isinstance(paths, list) else []:
+            if isinstance(path, str) and (title or performer):
+                self.__dict__.setdefault("_audio_tags", {})[os.path.abspath(path)] = (title, performer)
+
     async def _send_one(self, message, path: str, caption: str) -> list:
-        video_attribute = await utils.run_sync(_telegram_video_attribute, path)
+        attribute = await self._media_attribute(path)
         sent = await message.client.send_file(
             message.chat_id, path,
             reply_to=message.id, caption=caption,
             parse_mode="html",
             force_document=_file_type(path) == "other",
-            attributes=[video_attribute] if video_attribute else None,
+            attributes=[attribute] if attribute else None,
             part_size_kb=512,
         )
         return self._as_messages(sent)
 
     async def _send(self, message, path: str, caption: str, force_document: bool = False):
-        video_attribute = await utils.run_sync(_telegram_video_attribute, path)
+        attribute = await self._media_attribute(path)
         sent = await message.client.send_file(
             message.chat_id, path,
             reply_to=message.id, caption=caption,
             parse_mode="html",
             force_document=force_document,
-            attributes=[video_attribute] if video_attribute else None,
+            attributes=[attribute] if attribute else None,
             part_size_kb=512,
         )
         self._schedule_auto_delete(self._as_messages(sent))
@@ -3756,6 +3858,20 @@ class VideoDownloaderMod(loader.Module):
 
         images    = [p for p in valid if _file_type(p) == "image"]
         non_images = [p for p in valid if _file_type(p) != "image"]
+        if non_images and all(_file_type(p) == "audio" for p in non_images):
+            # One message per track, so every track keeps its own title and
+            # performer (an album upload cannot carry per-file attributes).
+            for index, path in enumerate(non_images):
+                try:
+                    sent += await self._send_one(
+                        message, path, caption if index == 0 and not images else ""
+                    )
+                except Exception as e:
+                    logger.warning("Audio send failed: %s", e)
+            non_images = []
+            if not images:
+                self._schedule_auto_delete(sent)
+                return sent
 
         groups: list[list[str]] = []
         if images:
@@ -4347,10 +4463,41 @@ class VideoDownloaderMod(loader.Module):
 
     # ── main process ──────────────────────────────────────────────────────────
 
+    def _is_youtube_music_track_sync(self, url: str) -> bool:
+        """True for YouTube's auto-generated music tracks ("Artist - Topic").
+
+        Such uploads are a song over a still cover, so a video is pointless.
+        oEmbed is one small public request and needs no cookies.
+        """
+        if not (_is_youtube_url(url) and "watch?" in url and "list=" not in url):
+            return False
+        cache = self.__dict__.setdefault("_music_probe_cache", {})
+        if url in cache:
+            return cache[url]
+        verdict = False
+        try:
+            import requests
+
+            endpoint = "https://www.youtube.com/oembed?" + urlencode(
+                {"url": url, "format": "json"}
+            )
+            response = _safe_requests_get(requests, endpoint, timeout=6)
+            if response.status_code == 200:
+                author = str(response.json().get("author_name") or "")
+                verdict = author.rstrip().endswith(" - Topic")
+        except Exception as e:
+            logger.info("YouTube oEmbed probe failed: %s", e)
+        if len(cache) > 500:
+            cache.clear()
+        cache[url] = verdict
+        return verdict
+
     async def _process(self, url: str, message, status_msg, audio_override: bool = False):
         # Music links always produce an audio file; users need not toggle the
         # module-wide video/audio mode before sharing a Spotify/SoundCloud URL.
         audio    = bool(audio_override or _is_music_url(url) or self.config["audio_mode"])
+        if not audio and self.config.get("auto_music", True):
+            audio = await utils.run_sync(self._is_youtube_music_track_sync, url)
         platform = self._platform(url)
         self._reset_daily()
         self._stats["total"] += 1
