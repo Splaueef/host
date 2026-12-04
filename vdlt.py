@@ -1,4 +1,4 @@
-__version__ = (7, 3, 3)
+__version__ = (7, 3, 4)
 VERSION = ".".join(map(str, __version__))
 
 import os
@@ -133,19 +133,47 @@ class _OpenGraphParser(HTMLParser):
     def __init__(self):
         super().__init__()
         self.values: dict[str, str] = {}
+        self.multi: dict[str, list[str]] = {}
+        self.title = ""
+        self._in_title = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]):
-        if tag.lower() != "meta":
+        tag = tag.lower()
+        if tag == "title":
+            self._in_title = True
+            return
+        if tag != "meta":
             return
         values = {str(key).lower(): value for key, value in attrs if value is not None}
         name = values.get("property") or values.get("name")
         content = values.get("content")
         if name and content:
-            self.values[name.lower()] = content.strip()
+            name = name.lower()
+            self.values.setdefault(name, content.strip())
+            self.multi.setdefault(name, []).append(content.strip())
+
+    def handle_endtag(self, tag: str):
+        if tag.lower() == "title":
+            self._in_title = False
+
+    def handle_data(self, data: str):
+        if self._in_title:
+            self.title += data
 
 
-def _spotify_track_metadata(html_text: str) -> tuple[str, str] | None:
-    """Extract a track title and artist from Spotify's public share page."""
+# Words Spotify puts between artist and year in ``og:description``
+# (``Listen to X on Spotify. Song · Artist · 2019``), in a few UI languages.
+_SPOTIFY_TYPE_WORDS = {
+    "song", "single", "ep", "album", "track",
+    "пісня", "сингл", "альбом", "трек", "песня",
+}
+
+
+def _spotify_track_info(html_text: str) -> dict | None:
+    """Title, artist and duration from Spotify's public share page.
+
+    Only the page's public metadata is read; audio is never requested.
+    """
     parser = _OpenGraphParser()
     try:
         parser.feed(html_text or "")
@@ -153,15 +181,49 @@ def _spotify_track_metadata(html_text: str) -> tuple[str, str] | None:
         return None
 
     title = parser.values.get("og:title", "").strip()
-    description = parser.values.get("og:description", "").strip()
     if not title:
         return None
 
-    # Spotify descriptions normally start with ``Artist · Track · ...``.
-    # Do not use the track itself as the artist if the page layout changes.
-    parts = [part.strip() for part in re.split(r"\s*[·•]\s*", description) if part.strip()]
-    artist = parts[0] if parts and parts[0].casefold() != title.casefold() else ""
-    return title, artist
+    artist = ", ".join(
+        name for name in parser.multi.get("music:musician_description", []) if name
+    )
+    if not artist:
+        # ``<title>Track - song and lyrics by A, B | Spotify</title>``
+        match = re.search(
+            r"\bby\s+(.+?)\s*\|\s*Spotify\s*$", parser.title.strip(), re.I
+        )
+        if match:
+            artist = match.group(1).strip()
+    if not artist:
+        description = parser.values.get("og:description", "").strip()
+        # Drop the ``Listen to <title> on Spotify.`` sentence if present.
+        description = re.sub(r"^.*?\bSpotify\.\s*", "", description, flags=re.I)
+        for part in re.split(r"\s*[·•]\s*", description):
+            part = part.strip()
+            folded = part.casefold()
+            if (not part or folded == title.casefold()
+                    or folded in _SPOTIFY_TYPE_WORDS or re.fullmatch(r"\d{4}", part)):
+                continue
+            artist = part
+            break
+
+    duration = None
+    with contextlib.suppress(TypeError, ValueError):
+        value = int(float(parser.values.get("music:duration", "")))
+        if 0 < value < 6 * 3600:
+            duration = value
+    return {"title": title, "artist": artist, "duration": duration}
+
+
+def _spotify_track_metadata(html_text: str) -> tuple[str, str] | None:
+    """Extract a track title and artist from Spotify's public share page."""
+    info = _spotify_track_info(html_text)
+    return (info["title"], info["artist"]) if info else None
+
+
+def _is_youtube_search(target: str) -> bool:
+    """yt-dlp's ``ytsearchN:`` pseudo-URL, which runs on YouTube."""
+    return bool(re.match(r"^ytsearch(?:date)?(?:\d+|all)?:", target or ""))
 
 def _hostname_matches(hostname: str, domain: str) -> bool:
     domain = _strip_www(domain.strip().strip("/"))
@@ -1144,6 +1206,15 @@ class VideoDownloaderMod(loader.Module):
             loader.ConfigValue("browser_user", "", "Користувач Firefox (порожньо = поточний)"),
             loader.ConfigValue("yt_cookies_mode",   "auto", "Cookies: auto/always/never. auto = файл cookies, потім Firefox fallback"),
             loader.ConfigValue("songlink_enabled",  True, "Шукати альтернативні музичні платформи через song.link"),
+            loader.ConfigValue(
+                "spotify_client_id", "",
+                "Client ID власного застосунку Spotify Web API для spotDL (developer.spotify.com; порожньо = спільні ключі spotDL)",
+                validator=loader.validators.Hidden(loader.validators.String()),
+            ),
+            loader.ConfigValue(
+                "spotify_client_secret", "", "Client Secret того ж застосунку Spotify Web API",
+                validator=loader.validators.Hidden(loader.validators.String()),
+            ),
             loader.ConfigValue("music_channels", [], "Канали для пошуку музики: @username або -100ID"),
             loader.ConfigValue("music_search_limit", 25, "Скільки повідомлень перевіряти в кожному музичному каналі"),
             loader.ConfigValue("cobalt_api_url", "", "Cobalt API fallback для YouTube (URL власного/доступного інстансу)"),
@@ -1201,11 +1272,13 @@ class VideoDownloaderMod(loader.Module):
 
     def _download_cookies(self, url: str) -> str | None:
         """Cookies for a download: VoiceChat's YouTube session comes first."""
-        if _is_youtube_url(url):
+        search = _is_youtube_search(url)
+        if search or _is_youtube_url(url):
             shared = self._voicechat_cookies()
             if shared:
                 return shared
-        return self._cookies_for(url)
+        # ``ytsearch:`` has no host: pick the cookies YouTube itself would get.
+        return self._cookies_for("https://www.youtube.com/" if search else url)
 
     # ── VoiceChat ─────────────────────────────────────────────────────────────
     #
@@ -2345,7 +2418,7 @@ class VideoDownloaderMod(loader.Module):
 
     def _youtube_cookie_candidates(self, url: str) -> list[tuple[str | None, bool, str]]:
         cookies = self._download_cookies(url)
-        if not _is_youtube_url(url):
+        if not (_is_youtube_url(url) or _is_youtube_search(url)):
             return [(cookies, False, "cookies" if cookies else "anon")]
         mode = self._yt_cookies_mode()
         if mode == "never":
@@ -2782,7 +2855,8 @@ class VideoDownloaderMod(loader.Module):
         return "best[ext=mp4]/bestvideo*+bestaudio/best", "mp4"
 
     def _run_ytdlp_cli_sync(
-        self, url: str, base_name: str, audio: bool, browser_retry: bool = False
+        self, url: str, base_name: str, audio: bool, browser_retry: bool = False,
+        extra_args: list[str] | None = None,
     ) -> list[str] | str | None:
         cmd = self._ytdlp_cli_prefix()
         browser_cookies = self._yt_browser_cookies_value()
@@ -2857,6 +2931,11 @@ class VideoDownloaderMod(loader.Module):
             max_size = int(self.config.get("max_size", 0) or 0)
             if max_size > 0:
                 dl_cmd += ["--max-filesize", f"{max_size}M"]
+            if extra_args:
+                dl_cmd += list(extra_args)
+            # The URL goes last, after ``--``, so a search phrase or URL
+            # starting with ``-`` is never read as an option.
+            dl_cmd += ["--", url]
             try:
                 proc = subprocess.run(dl_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=int(self.config.get("task_timeout", _TASK_TIMEOUT)), env=_subprocess_env_for_cookie_owner())
             except subprocess.TimeoutExpired:
@@ -2864,7 +2943,8 @@ class VideoDownloaderMod(loader.Module):
             except Exception as e:
                 logger.warning("yt-dlp CLI download failed: %s", e)
                 continue
-            if proc.returncode != 0:
+            # 101: ``--max-downloads`` was reached, i.e. the file is there.
+            if proc.returncode not in (0, 101):
                 output = proc.stdout or ""
                 if "File is larger than max-filesize" in output or "exceeds limit" in output:
                     _cleanup(f"{base_name}_cli")
@@ -3112,7 +3192,21 @@ class VideoDownloaderMod(loader.Module):
             sys.executable, "-m", "spotdl", "download", url,
             "--format", audio_format, "--output", output,
             "--threads", "2",
+            *self._spotdl_credentials(),
         ]
+        # spotDL fetches the matched audio from YouTube Music: give it the
+        # same YouTube session a YouTube link gets, or it hits the bot check.
+        cookies = (
+            None if self._yt_cookies_mode() == "never"
+            else self._download_cookies("https://music.youtube.com/")
+        )
+        if cookies:
+            cmd += ["--cookie-file", cookies]
+        ffmpeg = self._find_executable(
+            str(self.config.get("ffmpeg_path", "") or "").strip(), ["ffmpeg"]
+        )
+        if ffmpeg and os.path.isfile(ffmpeg):
+            cmd += ["--ffmpeg", ffmpeg]
         try:
             proc = subprocess.run(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -3126,7 +3220,13 @@ class VideoDownloaderMod(loader.Module):
             logger.warning("spotDL failed to start: %s", e)
             return None
         if proc.returncode != 0:
-            logger.warning("spotDL failed: %s", (proc.stdout or "")[-700:])
+            output = proc.stdout or ""
+            if re.search(r"rate.?limit|429|retry will occur", output, re.I):
+                logger.warning(
+                    "spotDL: Spotify API rate limit on the shared keys; set "
+                    "spotify_client_id/spotify_client_secret in .config"
+                )
+            logger.warning("spotDL failed: %s", output[-700:])
             return None
 
         files = []
@@ -3142,7 +3242,11 @@ class VideoDownloaderMod(loader.Module):
         return sorted(files)[:max_items] or None
 
     def _spotify_public_metadata_sync(self, url: str) -> tuple[str, str] | None:
-        """Read only the title/artist exposed by Spotify's public share page."""
+        info = self._spotify_public_info_sync(url)
+        return (info["title"], info["artist"]) if info else None
+
+    def _spotify_public_info_sync(self, url: str) -> dict | None:
+        """Read only the title/artist/duration of Spotify's public share page."""
         try:
             import requests
 
@@ -3159,7 +3263,7 @@ class VideoDownloaderMod(loader.Module):
                 },
             )
             response.raise_for_status()
-            return _spotify_track_metadata(response.text)
+            return _spotify_track_info(response.text)
         except Exception as e:
             logger.warning("Could not read public Spotify metadata: %s", e)
             return None
@@ -3211,41 +3315,95 @@ class VideoDownloaderMod(loader.Module):
         """Resolve Spotify metadata and download the closest public audio result.
 
         Spotify audio is never requested or decrypted.  The share page supplies
-        only a search phrase, which yt-dlp resolves through its normal supported
-        public sources (YouTube search by default).
+        only a search phrase and the track length; yt-dlp searches YouTube
+        (with the same cookies as a YouTube link) and, when the length is
+        known, takes the first result that is within a few seconds of it, so
+        clips, live versions and hour-long loops are skipped.
         """
-        metadata = self._spotify_public_metadata_sync(url)
-        if not metadata:
+        info = self._spotify_public_info_sync(url)
+        if not info:
             return None
-        title, artist = metadata
+        title, artist = info["title"], info["artist"]
         search_terms = " - ".join(part for part in (artist, title) if part)
         if not search_terms:
             return None
-        query = f"ytsearch1:{search_terms} audio"
         logger.info("Spotify metadata resolved; searching public source for %r", search_terms)
-        return self._run_ytdlp_cli_sync(query, f"{base_name}_spotify_search", True)
+
+        attempts: list[tuple[str, list[str] | None]] = []
+        duration = info.get("duration")
+        if duration:
+            slack = max(8, duration // 20)
+            attempts.append((
+                f"ytsearch8:{search_terms}",
+                [
+                    "--match-filter",
+                    f"duration >= {max(1, duration - slack)} & duration <= {duration + slack}",
+                    "--max-downloads", "1",
+                ],
+            ))
+        attempts.append((f"ytsearch1:{search_terms} audio", None))
+
+        for index, (query, extra) in enumerate(attempts):
+            result = self._run_ytdlp_cli_sync(
+                query, f"{base_name}_spotify_search{index}", True, extra_args=extra
+            )
+            if result:
+                # AUTH_REQUIRED/TOO_LARGE would be the same for the next query.
+                return result
+        return None
+
+    def _spotdl_credentials(self) -> list[str]:
+        client_id = str(self.config.get("spotify_client_id", "") or "").strip()
+        client_secret = str(self.config.get("spotify_client_secret", "") or "").strip()
+        if client_id and client_secret:
+            return ["--client-id", client_id, "--client-secret", client_secret]
+        return []
 
     async def _dl_spotify(self, url: str, base_name: str, status_msg):
         await status_msg.edit(self.strings("loading_music"))
+        auth_required = False
+
         # First ask song.link for the same release on SoundCloud/Bandcamp/etc.
         # This keeps Spotify as metadata only and avoids depending on YouTube.
         result = await utils.run_sync(self._run_songlink_music_sync, url, base_name)
-        if result:
+        if result == "AUTH_REQUIRED":
+            auth_required = True
+        elif result:
             return result
 
         path = urlsplit(url).path.lower()
+        is_track = "/track/" in path or _url_is(url, "spotify.link")
         # A single track is more reliable when Spotify is used only as a
         # metadata catalogue and yt-dlp performs the public-source search.
-        if "/track/" in path:
+        if is_track:
             result = await utils.run_sync(
                 self._run_spotify_track_search_sync, url, base_name
             )
+            if result == "AUTH_REQUIRED":
+                auth_required = True
+                # YouTube asked for a bot check: let VoiceChat's browser renew
+                # its session (as for a YouTube link) and search once more.
+                browser = self._voicechat_browser()
+                if (browser is not None and self._yt_cookies_mode() != "never"
+                        and await self._refresh_voicechat_session(browser)):
+                    result = await utils.run_sync(
+                        self._run_spotify_track_search_sync, url, f"{base_name}_retry"
+                    )
+                    auth_required = result == "AUTH_REQUIRED"
             if result and result != "AUTH_REQUIRED":
                 return result
 
         # spotDL remains useful for albums/playlists and as a compatibility
         # fallback when Spotify changes its public page metadata.
-        return await utils.run_sync(self._run_spotdl_sync, url, base_name)
+        result = await utils.run_sync(self._run_spotdl_sync, url, base_name)
+        if result:
+            return result
+        if auth_required:
+            logger.warning(
+                "Spotify: every public source hit a YouTube bot check; "
+                "renew the YouTube session (.vcbrowser) and try again"
+            )
+        return None
 
     def _run_cobalt_sync(self, url: str, base_name: str, audio: bool):
         """Use a Cobalt-compatible API as the final YouTube transport fallback."""

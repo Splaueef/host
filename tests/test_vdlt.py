@@ -202,6 +202,7 @@ class VideoFormatTests(unittest.TestCase):
         self.assertEqual(download_command[download_command.index("--concurrent-fragments") + 1], "6")
         self.assertIn("--merge-output-format", download_command)
         self.assertNotIn("--recode-video", download_command)
+        self.assertEqual(download_command[-2:], ["--", "https://youtube.com/watch?v=clip"])
 
     def test_media_shape_keeps_square_separate_from_landscape(self):
         self.assertEqual(vdlt._media_shape(1080, 1080), "square")
@@ -874,6 +875,95 @@ class VoiceChatSessionTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIsNone(result)
         module._refresh_firefox_cookies_sync.assert_called_once()
+
+
+SPOTIFY_PAGE = """<html><head>
+<title>Never Gonna Give You Up - song and lyrics by Rick Astley | Spotify</title>
+<meta property="og:title" content="Never Gonna Give You Up"/>
+<meta property="og:description" content="Listen to Never Gonna Give You Up on Spotify. Song \u00b7 Rick Astley \u00b7 1987"/>
+<meta name="music:duration" content="213"/>
+<meta name="music:musician_description" content="Rick Astley"/>
+</head></html>"""
+
+
+class SpotifyTests(unittest.IsolatedAsyncioTestCase):
+    def test_track_info_reads_artist_and_duration(self):
+        self.assertEqual(
+            vdlt._spotify_track_info(SPOTIFY_PAGE),
+            {"title": "Never Gonna Give You Up", "artist": "Rick Astley", "duration": 213},
+        )
+
+    def test_artist_from_current_description_format(self):
+        page = (
+            '<meta property="og:title" content="Track"/>'
+            '<meta property="og:description" content="Listen to Track on Spotify. Song \u00b7 Some Band \u00b7 2021"/>'
+        )
+        self.assertEqual(vdlt._spotify_track_metadata(page), ("Track", "Some Band"))
+        legacy = (
+            '<meta property="og:title" content="Track"/>'
+            '<meta property="og:description" content="Some Band \u00b7 Song \u00b7 2021"/>'
+        )
+        self.assertEqual(vdlt._spotify_track_metadata(legacy), ("Track", "Some Band"))
+
+    def test_youtube_search_gets_youtube_cookies(self):
+        module = object.__new__(vdlt.VideoDownloaderMod)
+        module.config = {"yt_cookies_mode": "auto"}
+        module._voicechat_cookies = lambda: "/vc/cookies.txt"
+        module._cookies_for = lambda url: None
+        self.assertTrue(vdlt._is_youtube_search("ytsearch8:a - b"))
+        self.assertFalse(vdlt._is_youtube_search("https://example.com/ytsearch1:x"))
+        self.assertEqual(
+            module._youtube_cookie_candidates("ytsearch1:artist - title"),
+            [("/vc/cookies.txt", False, "cookies")],
+        )
+        module._voicechat_cookies = lambda: None
+        seen = []
+        module._cookies_for = lambda url: seen.append(url) or "/c.txt"
+        self.assertEqual(module._download_cookies("ytsearch1:x"), "/c.txt")
+        self.assertEqual(seen, ["https://www.youtube.com/"])
+
+    def test_track_search_filters_by_duration_then_falls_back(self):
+        module = object.__new__(vdlt.VideoDownloaderMod)
+        module._spotify_public_info_sync = lambda url: {
+            "title": "Song", "artist": "Band", "duration": 200,
+        }
+        calls = []
+
+        def cli(query, base, audio, extra_args=None):
+            calls.append((query, extra_args))
+            return None if len(calls) == 1 else ["/out.mp3"]
+
+        module._run_ytdlp_cli_sync = cli
+        result = module._run_spotify_track_search_sync("https://open.spotify.com/track/x", "/w/b")
+        self.assertEqual(result, ["/out.mp3"])
+        self.assertEqual(calls[0][0], "ytsearch8:Band - Song")
+        self.assertIn("duration >= 190 & duration <= 210", calls[0][1])
+        self.assertEqual(calls[1], ("ytsearch1:Band - Song audio", None))
+
+    async def test_bot_check_renews_voicechat_session_and_retries(self):
+        module = object.__new__(vdlt.VideoDownloaderMod)
+        module.config = {"yt_cookies_mode": "auto"}
+        module.strings = lambda key: key
+        status = types.SimpleNamespace(edit=unittest.mock.AsyncMock())
+
+        async def run_sync(func, *args):
+            return func(*args)
+
+        vdlt.utils.run_sync = run_sync
+        module._run_songlink_music_sync = lambda url, base: None
+        results = iter(["AUTH_REQUIRED", ["/ok.mp3"]])
+        module._run_spotify_track_search_sync = lambda url, base: next(results)
+        module._run_spotdl_sync = unittest.mock.Mock()
+        browser = object()
+        module._voicechat_browser = lambda: browser
+        module._refresh_voicechat_session = unittest.mock.AsyncMock(return_value=True)
+
+        result = await module._dl_spotify(
+            "https://open.spotify.com/track/x", "/w/b", status
+        )
+        self.assertEqual(result, ["/ok.mp3"])
+        module._refresh_voicechat_session.assert_awaited_once_with(browser)
+        module._run_spotdl_sync.assert_not_called()
 
 
 if __name__ == "__main__":
