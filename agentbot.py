@@ -1,5 +1,5 @@
 # meta developer: @Huang_Baike
-# meta version: 1.0.0
+# meta version: 1.1.0
 # meta description: Агент-бот: кожен діалог в особистих стає окремою гілкою у форум-групі.
 
 """Relay private dialogs into forum topics so a whole team can answer them."""
@@ -9,6 +9,9 @@ import collections
 import datetime
 import logging
 import random
+import re
+import time
+import unicodedata
 
 from telethon.errors import FloodWaitError, RPCError
 from telethon.tl import functions, types
@@ -23,6 +26,14 @@ TELEGRAM_SERVICE_ID = 777000
 TOPIC_TITLE_LIMIT = 128
 MESSAGE_MAP_LIMIT = 5000
 MEDIA_DOWNLOAD_LIMIT = 50 * 1024 * 1024
+GENERAL_TOPIC_ID = 1
+TOPIC_PAGE_SIZE = 100
+TOPIC_PAGE_LIMIT = 100
+TOPIC_INDEX_TTL = 120
+TITLE_MISS_TTL = 60
+# A Telegram user ID inside a topic title: "Name @user [7818078126]" or "7818078126".
+TITLE_ID_RE = re.compile(r"(?<!\d)\d{5,20}(?!\d)")
+BRACKETED_ID_RE = re.compile(r"[\[(]\s*(\d{5,20})\s*[\])]")
 TOPIC_ERRORS = (
     "TOPIC_DELETED",
     "TOPIC_CLOSED",
@@ -180,6 +191,9 @@ class AgentBotMod(loader.Module):
         self._own_ids = collections.OrderedDict()
         self._dm_to_group = collections.OrderedDict()
         self._group_to_dm = collections.OrderedDict()
+        self._topic_index = None
+        self._topic_index_time = 0.0
+        self._title_users = {}
 
     async def client_ready(self, client, db):
         self._client = client
@@ -223,6 +237,28 @@ class AgentBotMod(loader.Module):
             if saved == topic_id:
                 return int(user_id)
         return None
+
+    def _ignored_topics(self):
+        raw = self.get("ignored_topics", [])
+        if not isinstance(raw, list):
+            return set()
+        ignored = set()
+        for value in raw:
+            try:
+                ignored.add(int(value))
+            except (TypeError, ValueError):
+                continue
+        return ignored
+
+    def _ignore_topic(self, topic_id):
+        ignored = self._ignored_topics()
+        ignored.add(int(topic_id))
+        self.set("ignored_topics", sorted(ignored))
+        self._forget_title_cache()
+
+    def _forget_title_cache(self):
+        self._topic_index = None
+        self._title_users = {}
 
     @staticmethod
     def _remember(mapping, key, value):
@@ -271,7 +307,10 @@ class AgentBotMod(loader.Module):
     def _use_group(self, group_id):
         if self.get("topics_group") != group_id:
             self._save_topics({})
+            self.set("ignored_topics", [])
             self.set("topics_group", group_id)
+        if self._group_id != group_id:
+            self._forget_title_cache()
         self.set("group_id", group_id)
         self._group_id = group_id
         return group_id
@@ -424,6 +463,15 @@ class AgentBotMod(loader.Module):
             if current and current != stale:
                 return current
 
+            if stale:
+                self._forget_title_cache()
+            found = await self._find_topic(user.id, exclude=stale)
+            if found:
+                topics = self._topics()
+                topics[key] = found
+                self._save_topics(topics)
+                return found
+
             try:
                 topic_id = await self._create_topic(self._topic_title(user))
             except FloodWaitError:
@@ -439,6 +487,166 @@ class AgentBotMod(loader.Module):
             self._save_topics(topics)
             await self._send_card(user, topic_id)
             return topic_id
+
+    # ------------------------------------------------------- topics by title
+
+    @staticmethod
+    def _ids_in_title(title):
+        """User IDs written in a topic title, the bracketed one first.
+
+        Fancy Unicode digits (𝟕𝟖𝟏…) are normalised to plain ones.
+        """
+        text = unicodedata.normalize("NFKC", str(title or ""))
+        found = []
+        for value in BRACKETED_ID_RE.findall(text) + TITLE_ID_RE.findall(text):
+            number = int(value)
+            if number not in found:
+                found.append(number)
+        return found
+
+    @staticmethod
+    def _forum_request(name, **kwargs):
+        request = getattr(functions.channels, name, None)
+        if request is not None:
+            return request(channel=kwargs.pop("peer"), **kwargs)
+        return getattr(functions.messages, name)(**kwargs)
+
+    @staticmethod
+    def _topic_entries(result):
+        entries = []
+        for topic in getattr(result, "topics", None) or []:
+            topic_id = getattr(topic, "id", None)
+            title = getattr(topic, "title", None)
+            if not topic_id or title is None or topic_id == GENERAL_TOPIC_ID:
+                continue
+            entries.append((topic_id, title, bool(getattr(topic, "closed", False))))
+        return entries
+
+    async def _list_topics(self):
+        peer = await self._client.get_input_entity(self._group_peer)
+        entries = []
+        seen = set()
+        offset_date, offset_id, offset_topic = None, 0, 0
+        for _ in range(TOPIC_PAGE_LIMIT):
+            result = await self._client(
+                self._forum_request(
+                    "GetForumTopicsRequest",
+                    peer=peer,
+                    offset_date=offset_date,
+                    offset_id=offset_id,
+                    offset_topic=offset_topic,
+                    limit=TOPIC_PAGE_SIZE,
+                )
+            )
+            topics = getattr(result, "topics", None) or []
+            fresh = [item for item in self._topic_entries(result) if item[0] not in seen]
+            entries.extend(fresh)
+            seen.update(getattr(topic, "id", None) for topic in topics)
+            if len(topics) < TOPIC_PAGE_SIZE or not fresh:
+                break
+            last = topics[-1]
+            offset_topic = last.id
+            offset_id = getattr(last, "top_message", 0) or 0
+            dates = {
+                getattr(item, "id", None): getattr(item, "date", None)
+                for item in getattr(result, "messages", None) or []
+            }
+            offset_date = dates.get(offset_id)
+        return entries
+
+    async def _title_index(self):
+        """Map user IDs found in topic titles to their topics (cached)."""
+        now = time.monotonic()
+        if (
+            self._topic_index is not None
+            and now - self._topic_index_time < TOPIC_INDEX_TTL
+        ):
+            return self._topic_index
+        ignored = self._ignored_topics()
+        index = {}
+        for topic_id, title, closed in await self._list_topics():
+            if topic_id in ignored:
+                continue
+            for user_id in self._ids_in_title(title):
+                index.setdefault(user_id, []).append((closed, topic_id))
+        for candidates in index.values():
+            # Open topics win over closed ones, older topics over newer duplicates.
+            candidates.sort()
+        self._topic_index = index
+        self._topic_index_time = now
+        return index
+
+    async def _find_topic(self, user_id, exclude=None):
+        """Existing topic whose title carries this user's ID, if any."""
+        try:
+            index = await self._title_index()
+        except FloodWaitError:
+            raise
+        except (RPCError, ValueError, TypeError, AttributeError) as error:
+            logger.info("AgentBot could not list forum topics: %s", error)
+            return None
+        linked = set(self._topics().values())
+        for _, topic_id in index.get(int(user_id), []):
+            if topic_id == exclude:
+                continue
+            owner = self._user_by_topic(topic_id) if topic_id in linked else None
+            if owner is not None and owner != int(user_id):
+                continue
+            return topic_id
+        return None
+
+    async def _topic_title_by_id(self, topic_id):
+        peer = await self._client.get_input_entity(self._group_peer)
+        result = await self._client(
+            self._forum_request(
+                "GetForumTopicsByIDRequest", peer=peer, topics=[topic_id]
+            )
+        )
+        for entry_id, title, _ in self._topic_entries(result):
+            if entry_id == topic_id:
+                return title
+        return None
+
+    async def _is_user(self, user_id):
+        try:
+            entity = await self._client.get_entity(user_id)
+        except FloodWaitError:
+            raise
+        except (RPCError, ValueError, TypeError):
+            return False
+        return isinstance(entity, types.User) and not getattr(entity, "is_self", False)
+
+    async def _user_by_title(self, topic_id):
+        """Resolve a topic that is not linked yet by the user ID in its title."""
+        if topic_id == GENERAL_TOPIC_ID or topic_id in self._ignored_topics():
+            return None
+        cached = self._title_users.get(topic_id)
+        now = time.monotonic()
+        if cached is not None:
+            user_id, moment = cached
+            if user_id is not None or now - moment < TITLE_MISS_TTL:
+                return user_id
+
+        user_id = None
+        try:
+            title = await self._topic_title_by_id(topic_id)
+            for candidate in self._ids_in_title(title):
+                if candidate != self._me_id and await self._is_user(candidate):
+                    user_id = candidate
+                    break
+        except FloodWaitError:
+            raise
+        except (RPCError, ValueError, TypeError, AttributeError) as error:
+            logger.info("AgentBot could not read topic %s: %s", topic_id, error)
+            return None
+
+        self._title_users[topic_id] = (user_id, now)
+        if user_id is not None:
+            topics = self._topics()
+            if str(user_id) not in topics:
+                topics[str(user_id)] = topic_id
+                self._save_topics(topics)
+        return user_id
 
     # --------------------------------------------------------------- user card
 
@@ -671,6 +879,8 @@ class AgentBotMod(loader.Module):
             return
         user_id = self._user_by_topic(topic_id)
         if user_id is None:
+            user_id = await self._user_by_title(topic_id)
+        if user_id is None:
             return
 
         reply_to = None
@@ -720,6 +930,7 @@ class AgentBotMod(loader.Module):
 
     async def _forget(self, message, args):
         target = None
+        topic_id = None
         if args:
             try:
                 target = int(args)
@@ -727,16 +938,24 @@ class AgentBotMod(loader.Module):
                 target = None
         elif self._group_id and message.chat_id == self._group_peer:
             topic_id, _ = self._topic_of(message)
-            target = self._user_by_topic(topic_id) if topic_id else None
+            if topic_id:
+                target = self._user_by_topic(topic_id)
+                if target is None:
+                    target = await self._user_by_title(topic_id)
         else:
             return await utils.answer(
                 message, self.strings("forget_usage").format(p=self.get_prefix())
             )
 
-        topics = self._topics()
-        if target is None or str(target) not in topics:
+        if target is None:
             return await utils.answer(message, self.strings("not_found"))
-        del topics[str(target)]
+        topics = self._topics()
+        linked = topics.pop(str(target), None)
+        if linked is None and topic_id is None:
+            return await utils.answer(message, self.strings("not_found"))
+        # Remember the unlinked topic so its title is not matched again.
+        for unlinked in {linked, topic_id} - {None}:
+            self._ignore_topic(unlinked)
         self._save_topics(topics)
         await utils.answer(message, self.strings("forgot").format(target))
 

@@ -127,6 +127,8 @@ def _load_module():
             GetFullChannelRequest=_request_class("GetFullChannelRequest"),
             ToggleForumRequest=_request_class("ToggleForumRequest"),
             CreateForumTopicRequest=_request_class("CreateForumTopicRequest"),
+            GetForumTopicsRequest=_request_class("GetForumTopicsRequest"),
+            GetForumTopicsByIDRequest=_request_class("GetForumTopicsByIDRequest"),
         ),
         messages=types.SimpleNamespace(
             EditChatAboutRequest=_request_class("EditChatAboutRequest"),
@@ -175,6 +177,8 @@ class _Client:
         self.next_topic = 100
         self.next_message = 1
         self.fail_topic_once = None
+        self.forum_topics = {}
+        self.users = {}
 
     async def __call__(self, request):
         name = type(request).__name__
@@ -200,10 +204,31 @@ class _Client:
             return types.SimpleNamespace(chats=[chat])
         if name == "CreateForumTopicRequest":
             self.next_topic += 1
+            self.forum_topics[self.next_topic] = kwargs["title"]
             message = types.SimpleNamespace(
                 id=self.next_topic, action=MessageActionTopicCreate()
             )
             return types.SimpleNamespace(updates=[UpdateNewChannelMessage(message)])
+        if name == "GetForumTopicsRequest":
+            ordered = sorted(self.forum_topics.items())
+            if kwargs["offset_topic"]:
+                ordered = [item for item in ordered if item[0] > kwargs["offset_topic"]]
+            page = ordered[: kwargs["limit"]]
+            return types.SimpleNamespace(
+                topics=[
+                    types.SimpleNamespace(id=i, title=t, closed=False, top_message=i)
+                    for i, t in page
+                ],
+                messages=[],
+            )
+        if name == "GetForumTopicsByIDRequest":
+            return types.SimpleNamespace(
+                topics=[
+                    types.SimpleNamespace(id=i, title=self.forum_topics[i], closed=False)
+                    for i in kwargs["topics"]
+                    if i in self.forum_topics
+                ]
+            )
         if name == "GetFullUserRequest":
             return types.SimpleNamespace(
                 full_user=types.SimpleNamespace(about="hello", common_chats_count=2)
@@ -217,6 +242,11 @@ class _Client:
 
     async def get_input_entity(self, peer):
         return peer
+
+    async def get_entity(self, peer):
+        if peer in self.users:
+            return self.users[peer]
+        raise ValueError("Could not find the input entity")
 
     async def iter_dialogs(self):
         for dialog in self.dialogs:
@@ -410,6 +440,79 @@ class AgentBotTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self.module._topics(), {})
         self.assertIn("42", agentbot.utils.answer.await_args.args[1])
+
+    def test_ids_in_title_understand_fancy_names_and_digits(self):
+        ids = agentbot.AgentBotMod._ids_in_title
+        self.assertEqual(
+            ids("𝓗𝓾𝓪𝓷𝓰 𝓑𝓪𝓲𝓴𝓮 @huang_baike [7818078126]"), [7818078126]
+        )
+        self.assertEqual(ids("7818078126"), [7818078126])
+        self.assertEqual(ids("𝟕𝟖𝟏𝟖𝟎𝟕𝟖𝟏𝟐𝟔 · Ann"), [7818078126])
+        self.assertEqual(ids("Order 12345 [7818078126]"), [7818078126, 12345])
+        self.assertEqual(ids("Ann 2024"), [])
+
+    async def _ready_with_topics(self, topics):
+        client = _Client()
+        client.forum_topics.update(topics)
+        await self.module.client_ready(client, None)
+        return client
+
+    async def test_renamed_topic_with_user_id_is_reused(self):
+        client = await self._ready_with_topics(
+            {77: "𝓗𝓾𝓪𝓷𝓰 𝓑𝓪𝓲𝓴𝓮 @huang_baike [7818078126]", 78: "Other"}
+        )
+        user = _User(7818078126, "Huang")
+
+        await self.module.watcher(_private(user, "Привіт"))
+
+        self.assertFalse(self._named(client, "CreateForumTopicRequest"))
+        self.assertEqual(self.module._topics(), {"7818078126": 77})
+        self.assertEqual(len(client.sent), 2)  # welcome + the message, no card
+        self.assertEqual(client.sent[-1][2], 77)
+
+    async def test_plain_id_title_is_found_across_pages(self):
+        client = await self._ready_with_topics(
+            {70: "a", 71: "b", 72: "c", 73: "7818078126"}
+        )
+        with mock.patch.object(agentbot, "TOPIC_PAGE_SIZE", 2):
+            await self.module.watcher(_private(_User(7818078126)))
+
+        self.assertFalse(self._named(client, "CreateForumTopicRequest"))
+        self.assertEqual(self.module._topics(), {"7818078126": 73})
+
+    async def test_reply_in_unlinked_topic_reaches_user_from_title(self):
+        client = await self._ready_with_topics({77: "Huang @huang_baike [7818078126]"})
+        client.users[7818078126] = _User(7818078126)
+
+        reply = _group(77, "Відповідь")
+        await self.module.watcher(reply)
+
+        self.assertEqual(client.sent[-1][0], 7818078126)
+        self.assertIs(client.sent[-1][1], reply)
+        self.assertEqual(self.module._topics(), {"7818078126": 77})
+
+    async def test_title_number_that_is_not_a_user_is_ignored(self):
+        client = await self._ready_with_topics({77: "Замовлення 123456"})
+        count = len(client.sent)
+
+        await self.module.watcher(_group(77, "Відповідь"))
+
+        self.assertEqual(len(client.sent), count)
+        self.assertEqual(self.module._topics(), {})
+
+    async def test_forgotten_topic_is_not_matched_by_title_again(self):
+        client = await self._ready_with_topics({})
+        user = _User(42000)
+        await self.module.watcher(_private(user))
+        old_topic = self.module._topics()["42000"]
+        command = _group(old_topic, ".agentbot forget", out=True)
+        command.args = "forget"
+        await self.module.agentbot(command)
+
+        await self.module.watcher(_private(user, "again", message_id=2))
+
+        self.assertNotEqual(self.module._topics()["42000"], old_topic)
+        self.assertEqual(len(self._named(client, "CreateForumTopicRequest")), 2)
 
 
 if __name__ == "__main__":
