@@ -612,7 +612,27 @@ class InstagramChainTests(unittest.IsolatedAsyncioTestCase):
             "https://www.instagram.com/reel/abc", "b", None, False
         )
         self.assertEqual(result, ["clip.mp4"])
-        self.assertEqual(calls, ["ytdlp", "instaloader", "embed"])
+        # Public posts come from the embed page without touching the session.
+        self.assertEqual(calls, ["embed"])
+
+    async def test_logged_in_tools_follow_a_failed_embed(self):
+        module = _module()
+        calls = []
+
+        def step(name, value=None):
+            async def run(*args, **kwargs):
+                calls.append(name)
+                return value
+            return run
+
+        module._dl_instagram_embed = step("embed")
+        module._dl_instagram_ytdlp = step("ytdlp", ["clip.mp4"])
+        module._dl_instagram_instaloader = step("instaloader")
+        result = await module._download(
+            "https://www.instagram.com/reel/abc", "b", None, False
+        )
+        self.assertEqual(result, ["clip.mp4"])
+        self.assertEqual(calls, ["embed", "ytdlp"])
 
     async def test_cobalt_is_the_last_instagram_fallback(self):
         module = _module()
@@ -680,6 +700,76 @@ class InstagramSessionTests(unittest.TestCase):
             with open(copy, "w") as f:
                 f.write("")
             self.assertEqual(vdlt._ig_session_status(shared), "ok")
+
+
+class InstagramStealthTests(unittest.IsolatedAsyncioTestCase):
+    LINE = "#HttpOnly_.instagram.com\tTRUE\t/\tTRUE\t{exp}\t{name}\t{value}"
+
+    def _cookies(self, folder, name, **values):
+        exp = int(time.time()) + 86400
+        lines = ["# Netscape HTTP Cookie File", ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tyt"]
+        lines += [self.LINE.format(exp=exp, name=k, value=v) for k, v in values.items()]
+        path = os.path.join(folder, name)
+        with open(path, "w") as f:
+            f.write("\n".join(lines) + "\n")
+        return path
+
+    def test_user_agent_follows_firefox_profile(self):
+        with tempfile.TemporaryDirectory() as profile:
+            with open(os.path.join(profile, "compatibility.ini"), "w") as f:
+                f.write("[Compatibility]\nLastVersion=146.0.1_20261201/20261201\n"
+                        "LastPlatformDir=/usr/lib/firefox\n")
+            self.assertEqual(
+                vdlt._firefox_user_agent(profile),
+                "Mozilla/5.0 (X11; Linux x86_64; rv:146.0) Gecko/20100101 Firefox/146.0",
+            )
+            module = _module(firefox_profile=profile)
+            self.assertIn("Firefox/146.0", module._ig_user_agent())
+            module.config["ig_user_agent"] = "Custom/1.0"
+            self.assertEqual(module._ig_user_agent(), "Custom/1.0")
+        self.assertIsNone(vdlt._firefox_user_agent("/nonexistent"))
+
+    def test_refused_session_rests_without_cookies(self):
+        with tempfile.TemporaryDirectory() as folder:
+            shared = self._cookies(folder, "cookies.txt", sessionid="s1")
+            module = _module(cookies_file=shared, ig_cooldown=30)
+            base = os.path.join(folder, "task", "b")
+            self.assertIsNotNone(module._instagram_cookies("https://www.instagram.com/reel/x", base))
+            module._ig_session_refused("yt-dlp")
+            self.assertGreater(module._ig_cooldown_left(), 29 * 60)
+            self.assertIsNone(module._instagram_cookies("https://www.instagram.com/reel/x", base))
+            module.config["ig_cooldown"] = 0
+            module._ig_cooldown_until = 0
+            module._ig_session_refused("yt-dlp")
+            self.assertEqual(module._ig_cooldown_left(), 0)
+
+    def test_refreshed_cookies_are_saved_but_logout_is_not(self):
+        with tempfile.TemporaryDirectory() as folder:
+            shared = self._cookies(folder, "cookies.txt", sessionid="s1", rur="old")
+            copy = self._cookies(folder, "copy.txt", sessionid="s2", rur="new", csrftoken="c")
+            self.assertTrue(vdlt._ig_merge_cookies_back(copy, shared))
+            text = open(shared).read()
+            self.assertIn("\tsessionid\ts2", text)
+            self.assertIn("\trur\tnew", text)
+            self.assertIn("\tcsrftoken\tc", text)
+            self.assertIn("\tSID\tyt", text)
+            self.assertNotIn("\trur\told", text)
+            logged_out = self._cookies(folder, "out.txt", rur="x")
+            self.assertFalse(vdlt._ig_merge_cookies_back(logged_out, shared))
+            self.assertIn("\tsessionid\ts2", open(shared).read())
+
+    async def test_requests_are_spaced_out(self):
+        module = _module(ig_min_interval=5)
+        sleeps = []
+
+        async def fake_sleep(seconds):
+            sleeps.append(seconds)
+
+        with unittest.mock.patch.object(vdlt.asyncio, "sleep", fake_sleep):
+            await module._ig_pace()
+            await module._ig_pace()
+        self.assertEqual(len(sleeps), 1)
+        self.assertGreaterEqual(sleeps[0], 4.5)
 
 
 class MediaInfoTests(unittest.IsolatedAsyncioTestCase):
