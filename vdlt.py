@@ -1,4 +1,4 @@
-__version__ = (7, 3, 5)
+__version__ = (7, 3, 6)
 VERSION = ".".join(map(str, __version__))
 
 import os
@@ -16,6 +16,8 @@ import ipaddress
 import socket
 import json
 import signal
+import random
+import threading
 import getpass
 import sqlite3
 import contextlib
@@ -375,6 +377,18 @@ def _safe_requests_get(
     raise ValueError("Too many redirects")
 
 
+class _ProxiedRequests:
+    """``requests`` with a fixed proxy, for helpers that take the module."""
+
+    def __init__(self, requests_module, proxy: str):
+        self._requests = requests_module
+        self._proxies = {"http": proxy, "https": proxy}
+
+    def get(self, *args, **kwargs):
+        kwargs.setdefault("proxies", self._proxies)
+        return self._requests.get(*args, **kwargs)
+
+
 def _safe_requests_post(requests_module, url: str, *, timeout: int, json_data: dict,
                         headers: dict | None = None):
     """POST JSON only to a validated public endpoint (no implicit redirects)."""
@@ -598,6 +612,158 @@ def _private_cookie_copy(path: str | None, folder: str) -> str | None:
     except OSError as e:
         logger.warning("Could not copy cookies %s: %s", path, e)
         return path
+
+
+# One browser identity for every request made with a logged-in session.
+# A session cookie that shows up with four different User-Agents (yt-dlp,
+# gallery-dl, instaloader, requests) within seconds is the clearest bot signal.
+FALLBACK_BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
+)
+IG_DEFAULT_INTERVAL = 8        # seconds between logged-in Instagram requests
+SESSION_DEFAULT_INTERVAL = 4   # the same for other sites with cookies
+SESSION_DEFAULT_COOLDOWN = 30  # minutes without cookies after a site refuses them
+SESSION_COPY_TTL = 3600
+_COOKIE_WRITE_LOCK = threading.Lock()
+
+# The cookie that proves a login on each site. A task copy without it was
+# logged out by the site and must never overwrite the shared cookies.txt.
+SESSION_AUTH_COOKIES = {
+    "Instagram": ("sessionid",),
+    "Threads": ("sessionid",),
+    "X/Twitter": ("auth_token",),
+    "TikTok": ("sessionid", "sessionid_ss"),
+    "Reddit": ("reddit_session", "token_v2"),
+    "Pinterest": ("_pinterest_sess",),
+}
+# Domains whose cookies belong to each platform's session.
+SESSION_DOMAINS = dict(COOKIE_DOMAINS, Threads=("threads.net", "instagram.com"))
+
+_SESSION_BLOCK_MARKERS = (
+    "429", "too many requests", "rate limit", "rate-limit", "ratelimit",
+    "please wait a few minutes", "login required", "log in to", "login to",
+    "not logged in", "checkpoint", "challenge_required", "captcha",
+    "suspicious", "unusual activity", "automated", "could not authenticate",
+    "account is temporarily locked", "redirect to home page", "401",
+)
+
+
+def _is_session_block(error) -> bool:
+    """The site refused or throttled a logged-in request."""
+    text = str(error or "").lower()
+    return any(marker in text for marker in _SESSION_BLOCK_MARKERS)
+
+
+def _firefox_user_agent(profile: str) -> str | None:
+    """The UA of the Firefox that owns ``profile`` (from compatibility.ini)."""
+    try:
+        with open(os.path.join(profile, "compatibility.ini"), "r",
+                  encoding="utf-8", errors="ignore") as f:
+            text = f.read()
+    except OSError:
+        return None
+    m = re.search(r"^LastVersion=(\d+)\.", text, re.M)
+    if not m:
+        return None
+    major = m.group(1)
+    platform_dir = (re.search(r"^LastPlatformDir=(.*)$", text, re.M) or [None, ""])[1]
+    if "\\" in platform_dir or re.match(r"^[A-Za-z]:", platform_dir):
+        os_part = "Windows NT 10.0; Win64; x64"
+    elif platform_dir.startswith("/Applications") or ".app/" in platform_dir:
+        os_part = "Macintosh; Intel Mac OS X 10.15"
+    else:
+        os_part = "X11; Linux x86_64"
+    return f"Mozilla/5.0 ({os_part}; rv:{major}.0) Gecko/20100101 Firefox/{major}.0"
+
+
+def _parse_cookie_lines(path: str) -> list[tuple[str, list[str] | None]]:
+    """Netscape cookies.txt as (raw line, fields or None for comments)."""
+    rows = []
+    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+        for raw in f.read().splitlines():
+            line = raw[len("#HttpOnly_"):] if raw.startswith("#HttpOnly_") else raw
+            fields = line.split("\t")
+            if raw.startswith("#") and not raw.startswith("#HttpOnly_") or len(fields) < 7:
+                rows.append((raw, None))
+            else:
+                rows.append((raw, fields))
+    return rows
+
+
+def _has_live_cookie(path: str, domains: tuple[str, ...], names: tuple[str, ...]) -> bool:
+    try:
+        rows = _parse_cookie_lines(path)
+    except OSError:
+        return False
+    now = time.time()
+    for _raw, fields in rows:
+        if not fields or fields[5] not in names or not fields[6].strip('"'):
+            continue
+        if not any(_hostname_matches(fields[0].lstrip(".").lower(), d) for d in domains):
+            continue
+        try:
+            expires = int(float(fields[4] or 0))
+        except ValueError:
+            expires = 0
+        if not expires or expires > now:
+            return True
+    return False
+
+
+def _merge_session_cookies_back(
+    copy: str | None, shared: str | None, platform: str = "Instagram",
+) -> bool:
+    """Save cookies a site refreshed (Instagram rur/csrftoken, X ct0, a rotated
+    session...) from a task copy into the shared cookies.txt.
+
+    A browser keeps what the server sets; replaying the same stale values on
+    every request is another sign of a bot. A copy without a live login
+    cookie (logout/checkpoint) is ignored so the shared session is never wiped.
+    """
+    if not copy or not shared or copy == shared:
+        return False
+    domains = SESSION_DOMAINS.get(platform)
+    auth = SESSION_AUTH_COOKIES.get(platform)
+    if not domains or not auth or not os.path.isfile(copy):
+        return False
+    if not _has_live_cookie(copy, domains, auth):
+        return False
+    try:
+        fresh = {}
+        for raw, fields in _parse_cookie_lines(copy):
+            host = fields[0].lstrip(".").lower() if fields else ""
+            if fields and fields[6] and any(_hostname_matches(host, d) for d in domains):
+                fresh[(host, fields[5])] = raw
+        if not fresh:
+            return False
+        with _COOKIE_WRITE_LOCK:
+            rows = _parse_cookie_lines(shared)
+            out, changed, seen = [], False, set()
+            for raw, fields in rows:
+                key = (fields[0].lstrip(".").lower(), fields[5]) if fields else None
+                if key in fresh:
+                    seen.add(key)
+                    if fresh[key] != raw:
+                        raw, changed = fresh[key], True
+                out.append(raw)
+            for key, raw in fresh.items():
+                if key not in seen:
+                    out.append(raw)
+                    changed = True
+            if not changed:
+                return False
+            # Rewrite in place: keeps the file's owner and mode for other users.
+            with open(shared, "r+", encoding="utf-8") as f:
+                f.write("\n".join(out) + "\n")
+                f.truncate()
+        return True
+    except OSError as e:
+        logger.warning("Could not save refreshed %s cookies: %s", platform, e)
+        return False
+
+
+def _ig_merge_cookies_back(copy: str | None, shared: str | None) -> bool:
+    return _merge_session_cookies_back(copy, shared, "Instagram")
 
 
 def _cookie_domains_status(path: str | None = None) -> dict[str, bool]:
@@ -1260,6 +1426,26 @@ class VideoDownloaderMod(loader.Module):
                 "ig_password", "", "Instagram пароль",
                 validator=loader.validators.Hidden(loader.validators.String()),
             ),
+            loader.ConfigValue(
+                "browser_user_agent", "",
+                "User-Agent браузера, з якого взято cookies (порожньо = з Firefox-профілю модуля). Іде в усі запити з cookies, крім YouTube",
+            ),
+            loader.ConfigValue(
+                "ig_min_interval", IG_DEFAULT_INTERVAL,
+                "Мін. пауза між запитами з сесією Instagram, сек (+ випадковий розкид)",
+            ),
+            loader.ConfigValue(
+                "session_min_interval", SESSION_DEFAULT_INTERVAL,
+                "Мін. пауза між запитами з cookies до одного сайту (X, TikTok, Reddit, YouTube…), сек",
+            ),
+            loader.ConfigValue(
+                "session_cooldown", SESSION_DEFAULT_COOLDOWN,
+                "Хвилин не чіпати сесію сайту після відмови/ліміту (0 = вимкнено). YouTube не входить: його сесію оновлює браузер",
+            ),
+            loader.ConfigValue(
+                "ig_proxy", "",
+                "Проксі для Instagram (http://… або socks5://…), бажано з IP, де логінились",
+            ),
             loader.ConfigValue("transcript_lang",  "uk",  "Мова транскрипту"),
             loader.ConfigValue("task_timeout",     600,   "Таймаут завдання (сек)"),
             loader.ConfigValue("auto_update_ytdlp", True, "Автоматично оновлювати yt-dlp раз на добу"),
@@ -1333,6 +1519,11 @@ class VideoDownloaderMod(loader.Module):
 
     def _instagram_cookies(self, url: str, base_name: str) -> str | None:
         """A per-task copy of cookies.txt for Instagram, if it holds a live session."""
+        platform = "Threads" if _url_is(url, "threads.net") else "Instagram"
+        left = self._session_rest_left(platform) or self._ig_cooldown_left()
+        if left:
+            logger.info("%s: session rests %d more min, trying without cookies", platform, left // 60 + 1)
+            return None
         cookies = self._download_cookies(url)
         if not cookies:
             logger.warning("Instagram: cookies.txt has no instagram.com cookies")
@@ -1346,6 +1537,138 @@ class VideoDownloaderMod(loader.Module):
         return _private_cookie_copy(
             cookies, os.path.join(os.path.dirname(base_name) or ".", "ig_cookies")
         )
+
+    def _browser_user_agent(self) -> str:
+        configured = str(
+            self.config.get("browser_user_agent", "")
+            or self.config.get("ig_user_agent", "") or ""
+        ).strip()
+        if configured:
+            return configured
+        profile = self._cookie_manager().firefox_profile
+        return _firefox_user_agent(profile) or FALLBACK_BROWSER_USER_AGENT
+
+    _ig_user_agent = _browser_user_agent
+
+    def _ig_headers(self) -> dict:
+        return {
+            "User-Agent": self._browser_user_agent(),
+            "Accept-Language": "uk-UA,uk;q=0.9,en-US;q=0.8,en;q=0.7",
+        }
+
+    def _ig_proxy(self) -> str:
+        return str(self.config.get("ig_proxy", "") or "").strip()
+
+    # ── logged-in sessions ────────────────────────────────────────────────────
+    # Sites flag an account when its cookies arrive in bursts, from tools with
+    # different fingerprints, or keep coming right after a refusal. Every
+    # download with cookies goes through the helpers below.
+
+    def _session_rest_left(self, platform: str) -> int:
+        until = getattr(self, "_session_cooldowns", {}).get(platform, 0.0)
+        return max(0, int(until - time.time()))
+
+    def _ig_cooldown_left(self) -> int:
+        return self._session_rest_left("Instagram")
+
+    def _session_refused(self, platform: str, method: str) -> None:
+        """A site refused the logged-in session: let it rest instead of hitting
+        it again from the next tool, which is what gets accounts flagged."""
+        if platform == "YouTube":
+            return  # VoiceChat/Firefox refresh the YouTube session instead.
+        try:
+            minutes = float(
+                self.config.get("session_cooldown", SESSION_DEFAULT_COOLDOWN) or 0
+            )
+        except (TypeError, ValueError):
+            minutes = SESSION_DEFAULT_COOLDOWN
+        if minutes <= 0:
+            return
+        if not hasattr(self, "_session_cooldowns"):
+            self._session_cooldowns = {}
+        self._session_cooldowns[platform] = time.time() + minutes * 60
+        logger.warning(
+            "%s refused the session in %s; not using its cookies for %d min",
+            platform, method, int(minutes),
+        )
+
+    def _ig_session_refused(self, method: str) -> None:
+        self._session_refused("Instagram", method)
+
+    async def _pace(self, platform: str) -> None:
+        """Space out logged-in requests to one site like a person would."""
+        locks = self.__dict__.setdefault("_pace_locks", {})
+        lock = locks.setdefault(platform, asyncio.Lock())
+        key = "ig_min_interval" if platform in ("Instagram", "Threads") else "session_min_interval"
+        default = IG_DEFAULT_INTERVAL if key == "ig_min_interval" else SESSION_DEFAULT_INTERVAL
+        try:
+            interval = max(0.0, float(self.config.get(key, default)))
+        except (TypeError, ValueError):
+            interval = default
+        last = self.__dict__.setdefault("_pace_last", {})
+        async with lock:
+            gap = interval + random.uniform(0, interval * 0.6)
+            wait = last.get(platform, 0.0) + gap - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            last[platform] = time.monotonic()
+
+    async def _ig_pace(self) -> None:
+        await self._pace("Instagram")
+
+    def _session_cookies(self, url: str) -> str | None:
+        """Cookies for one download from a site that is not YouTube: a private
+        copy (a logout answer cannot wipe cookies.txt), or None while the
+        site's session rests after a refusal."""
+        if _is_youtube_url(url) or _is_youtube_search(url):
+            return self._download_cookies(url)
+        platform = _platform_name(url)
+        left = self._session_rest_left(platform)
+        if left:
+            logger.info("%s session rests %d more min, trying without cookies",
+                        platform, left // 60 + 1)
+            return None
+        shared = self._download_cookies(url)
+        if not shared or platform not in SESSION_AUTH_COOKIES:
+            return shared
+        folder = os.path.join(self._work_root(), "session_cookies")
+        with contextlib.suppress(OSError):
+            now = time.time()
+            for name in os.listdir(folder):
+                path = os.path.join(folder, name)
+                if now - os.path.getmtime(path) > SESSION_COPY_TTL:
+                    os.remove(path)
+        copy = _private_cookie_copy(shared, folder)
+        if copy and copy != shared:
+            self.__dict__.setdefault("_session_copies", {})[copy] = (shared, platform)
+        return copy
+
+    def _session_done(self, cookies: str | None, error=None, method: str = "") -> None:
+        """Finish a download made with ``_session_cookies``: rest the session
+        if the site refused it, otherwise keep the cookies it refreshed."""
+        entry = getattr(self, "_session_copies", {}).pop(cookies, None) if cookies else None
+        if not entry:
+            return
+        shared, platform = entry
+        try:
+            if error is not None and _is_session_block(error):
+                self._session_refused(platform, method or "download")
+            else:
+                _merge_session_cookies_back(cookies, shared, platform)
+        finally:
+            with contextlib.suppress(OSError):
+                os.remove(cookies)
+
+    def _session_headers(self, url: str, cookies: str | None) -> dict:
+        """Browser headers for a request with cookies; YouTube keeps yt-dlp's
+        own client headers, which its player clients depend on."""
+        if not cookies or _is_youtube_url(url) or _is_youtube_search(url):
+            return {}
+        return {"User-Agent": self._browser_user_agent()}
+
+    def _ig_save_cookies(self, copy: str | None) -> None:
+        if copy:
+            _ig_merge_cookies_back(copy, self._cookies_for("https://www.instagram.com/"))
 
     def _download_cookies(self, url: str) -> str | None:
         """Cookies for a download: VoiceChat's YouTube session comes first."""
@@ -2085,6 +2408,10 @@ class VideoDownloaderMod(loader.Module):
 
         out_dir = base_name + "_ig"
         cookies = self._instagram_cookies(url, base_name)
+        user_agent = self._ig_user_agent()
+        proxy = self._ig_proxy()
+        if cookies or (self.config.get("ig_username") and not self._ig_cooldown_left()):
+            await self._ig_pace()
 
         def _fetch():
             try:
@@ -2099,7 +2426,7 @@ class VideoDownloaderMod(loader.Module):
                     return None
 
             try:
-                il = instaloader.Instaloader(
+                il_kwargs = dict(
                     max_connection_attempts=1,
                     rate_controller=lambda ctx: _NoWaitRateController(ctx),
                     download_videos=True,
@@ -2113,12 +2440,24 @@ class VideoDownloaderMod(loader.Module):
                     filename_pattern="{owner_username}_{shortcode}_{mediaid}",
                     quiet=True,
                 )
+                try:
+                    il = instaloader.Instaloader(
+                        **il_kwargs,
+                        user_agent=user_agent,
+                        # The iPhone API is called with an app UA that does
+                        # not match the browser the cookies came from.
+                        iphone_support=False,
+                    )
+                except TypeError:  # instaloader < 4.9
+                    il = instaloader.Instaloader(**il_kwargs, user_agent=user_agent)
+                if proxy:
+                    il.context._session.proxies.update({"http": proxy, "https": proxy})
                 user = self.config["ig_username"]
                 pwd  = self.config["ig_password"]
                 with_session = bool(cookies and _load_ig_cookies(il, cookies))
                 if with_session:
                     pass
-                elif user and pwd:
+                elif user and pwd and not self._ig_cooldown_left():
                     try:
                         il.login(user, pwd)
                     except Exception as e:
@@ -2170,8 +2509,11 @@ class VideoDownloaderMod(loader.Module):
                 return results
             except Exception as e:
                 logger.warning("instaloader failed for %s: %s", shortcode, e)
-                if notes is not None and _is_instagram_auth_error(e):
-                    notes.append("instaloader")
+                if _is_instagram_auth_error(e):
+                    if notes is not None:
+                        notes.append("instaloader")
+                    if cookies:
+                        self._ig_session_refused("instaloader")
                 return None
             finally:
                 # FIX: завжди чистимо тимчасову директорію
@@ -2191,13 +2533,10 @@ class VideoDownloaderMod(loader.Module):
             try:
                 import requests
 
-                headers = {
-                    "User-Agent": (
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36"
-                    ),
-                    "Accept-Language": "en-US,en;q=0.8",
-                }
+                headers = self._ig_headers()
+                proxy = self._ig_proxy()
+                if proxy:
+                    requests = _ProxiedRequests(requests, proxy)
                 page = _safe_requests_get(
                     requests,
                     f"https://www.instagram.com/p/{shortcode}/embed/captioned/",
@@ -2238,6 +2577,10 @@ class VideoDownloaderMod(loader.Module):
 
         cookies = self._instagram_cookies(url, base_name)
         is_vertical = _is_vertical_url(url)
+        headers = self._ig_headers()
+        proxy = self._ig_proxy()
+        if cookies:
+            await self._ig_pace()
 
         def _dl():
             fmt_chain = (
@@ -2262,6 +2605,12 @@ class VideoDownloaderMod(loader.Module):
                     "postprocessors": postprocessors,
                 }
                 opts.update(self._fast_ytdlp_opts())
+                # A browser plays a reel over one connection, not 8 in parallel.
+                opts["concurrent_fragment_downloads"] = 1
+                opts["http_headers"] = dict(headers)
+                opts["sleep_interval_requests"] = 1
+                if proxy:
+                    opts["proxy"] = proxy
                 ffmpeg_location = self._ffmpeg_location()
                 if ffmpeg_location:
                     opts["ffmpeg_location"] = ffmpeg_location
@@ -2270,6 +2619,7 @@ class VideoDownloaderMod(loader.Module):
                 try:
                     with yt_dlp.YoutubeDL(opts) as ydl:
                         ydl.download([url])
+                    self._ig_save_cookies(cookies)
 
                     found_files = sorted([
                         p for p in glob.glob(f"{base_name}_ytdlp_*")
@@ -2289,6 +2639,8 @@ class VideoDownloaderMod(loader.Module):
                         # Another format will not help when the page itself is refused.
                         if notes is not None:
                             notes.append("yt-dlp")
+                        if cookies:
+                            self._ig_session_refused("yt-dlp")
                         return None
             return None
 
@@ -2436,19 +2788,25 @@ class VideoDownloaderMod(loader.Module):
         import requests
         import yt_dlp
 
-        cookies = self._download_cookies(url)
+        cookies = self._session_cookies(url)
+        if cookies:
+            await self._pace(_platform_name(url))
+        browser_headers = self._session_headers(url, cookies)
 
         def _dl():
             opts = {"quiet": True, "no_warnings": True,
                     "skip_download": True, "ignoreerrors": True}
             if cookies:
                 opts["cookiefile"] = cookies
+                opts["http_headers"] = dict(browser_headers)
             try:
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     info = ydl.extract_info(url, download=False)
             except Exception as e:
                 logger.warning("Twitter info failed: %s", e)
+                self._session_done(cookies, e, "yt-dlp")
                 return None
+            self._session_done(cookies)
 
             if not info:
                 return None
@@ -2497,9 +2855,10 @@ class VideoDownloaderMod(loader.Module):
         return configured
 
     def _youtube_cookie_candidates(self, url: str) -> list[tuple[str | None, bool, str]]:
-        cookies = self._download_cookies(url)
         if not (_is_youtube_url(url) or _is_youtube_search(url)):
+            cookies = self._session_cookies(url)
             return [(cookies, False, "cookies" if cookies else "anon")]
+        cookies = self._download_cookies(url)
         mode = self._yt_cookies_mode()
         if mode == "never":
             return [(None, False, "anon")]
@@ -2626,6 +2985,8 @@ class VideoDownloaderMod(loader.Module):
         loop = asyncio.get_event_loop()
         cookie_candidates = self._youtube_cookie_candidates(url)
         vertical = _is_vertical_url(url)
+        if any(cookies for cookies, _browser, _suffix in cookie_candidates):
+            await self._pace("YouTube")
 
         fmt_chain = (
             ["bestaudio/best", "bestaudio", "best"]
@@ -2721,6 +3082,9 @@ class VideoDownloaderMod(loader.Module):
             opts["ffmpeg_location"] = ffmpeg_location
         if cookies:
             opts["cookiefile"] = cookies
+            headers = self._session_headers(url, cookies)
+            if headers:
+                opts["http_headers"] = headers
         self._apply_browser_cookies(
             opts, url, allow=bool(cookies) if use_browser_cookies is None else use_browser_cookies
         )
@@ -2782,6 +3146,8 @@ class VideoDownloaderMod(loader.Module):
                 _cleanup(base_name)
                 return "AUTH_REQUIRED"
             logger.warning("DownloadError url=%s fmt='%s': %s", url, fmt, str(e)[:200])
+            if cookies and _is_session_block(e):
+                self.__dict__.setdefault("_last_session_error", {})[cookies] = str(e)
             _cleanup(base_name)
         except Exception as e:
             logger.exception("Error url=%s fmt='%s': %s", url, fmt, e)
@@ -2793,7 +3159,19 @@ class VideoDownloaderMod(loader.Module):
         audio: bool, quality: str, vertical: bool = False
     ) -> str | None:
         loop = asyncio.get_event_loop()
-        cookies = self._download_cookies(url)
+        cookies = self._session_cookies(url)
+        if cookies:
+            await self._pace(_platform_name(url))
+        try:
+            return await self._dl_ytdlp_chain(
+                url, base_name, status_msg, audio, quality, vertical, cookies, loop
+            )
+        finally:
+            self._session_done(cookies, getattr(self, "_last_session_error", {}).pop(cookies, None), "yt-dlp")
+
+    async def _dl_ytdlp_chain(
+        self, url, base_name, status_msg, audio, quality, vertical, cookies, loop
+    ) -> str | None:
         chain = (
             ["bestaudio/best", "bestaudio", "best"]
             if audio
@@ -2808,6 +3186,10 @@ class VideoDownloaderMod(loader.Module):
                 return "TOO_LARGE"
             if result:
                 return result
+            if cookies and cookies in getattr(self, "_last_session_error", {}):
+                # The site refused the session: more formats would only
+                # repeat the same logged-in request.
+                return None
         if self.config.get("auto_update_ytdlp", True):
             ok, _ = await self._auto_update_ytdlp(force=True)
             if ok:
@@ -2964,6 +3346,8 @@ class VideoDownloaderMod(loader.Module):
                 common.append("--force-ipv4")
             if cookies:
                 common += ["--cookies", cookies]
+                for header, value in self._session_headers(url, cookies).items():
+                    common += ["--add-headers", f"{header}:{value}"]
             if browser_cookies and use_browser_cookies:
                 common += ["--cookies-from-browser", browser_cookies]
             runtime = self._js_runtime or _preferred_js_runtime_arg()
@@ -3039,6 +3423,8 @@ class VideoDownloaderMod(loader.Module):
                     continue
                 logger.warning("yt-dlp CLI error: %s", output[-700:])
                 _cleanup(f"{base_name}_cli")
+                if cookies and not use_browser_cookies:
+                    self._session_done(cookies, output, "yt-dlp CLI")
                 continue
             paths = []
             for line in (proc.stdout or "").splitlines():
@@ -3048,6 +3434,8 @@ class VideoDownloaderMod(loader.Module):
                     paths.append(candidate)
             if not paths:
                 paths = [p for p in glob.glob(f"{base_name}_cli_*") if os.path.isfile(p) and os.path.getsize(p) > 0 and os.path.splitext(p)[1].lower() in VIDEO_EXTS | AUDIO_EXTS | IMAGE_EXTS]
+            if cookies and not use_browser_cookies:
+                self._session_done(cookies)
             if paths:
                 return sorted(dict.fromkeys(paths))
 
@@ -3056,6 +3444,8 @@ class VideoDownloaderMod(loader.Module):
     async def _dl_ytdlp_cli(self, url: str, base_name: str, audio: bool) -> list[str] | str | None:
         if not self.config.get("use_cli_ytdlp", True):
             return None
+        if self._cookies_for(url):
+            await self._pace(_platform_name(url))
         return await utils.run_sync(self._run_ytdlp_cli_sync, url, base_name, audio)
 
     def _refresh_firefox_cookies_sync(self, url: str) -> bool:
@@ -3203,11 +3593,28 @@ class VideoDownloaderMod(loader.Module):
     ) -> list | None:
         if not self.config.get("use_gallery_dl", True):
             return None
+        is_instagram = _url_is(url, "instagram.com", "instagr.am", "threads.net")
         cookies = (
             self._instagram_cookies(url, base_name)
-            if _url_is(url, "instagram.com", "instagr.am", "threads.net")
-            else self._download_cookies(url)
+            if is_instagram
+            else self._session_cookies(url)
         )
+        ig_options: list[str] = []
+        if is_instagram:
+            ig_options = [
+                "-o", f"user-agent={self._ig_user_agent()}",
+                "-o", "sleep-request=1.5-3.5",
+            ]
+            if self._ig_proxy():
+                ig_options += ["--proxy", self._ig_proxy()]
+            if cookies:
+                await self._ig_pace()
+        elif cookies:
+            ig_options = ["-o", "sleep-request=1.0-2.5"]
+            headers = self._session_headers(url, cookies)
+            if headers:
+                ig_options += ["-o", f"user-agent={headers['User-Agent']}"]
+            await self._pace(_platform_name(url))
 
         def _run():
             try:
@@ -3226,6 +3633,7 @@ class VideoDownloaderMod(loader.Module):
                 "-D", out_dir,
                 "-f", "{category}_{id}_{num}.{extension}",
                 "--no-mtime",
+                *ig_options,
             ]
             if cookies:
                 args += ["--cookies", cookies]
@@ -3238,11 +3646,22 @@ class VideoDownloaderMod(loader.Module):
                 )
                 if proc.returncode != 0:
                     logger.warning("gallery-dl failed: %s", proc.stdout[-500:])
-                    if notes is not None and _is_instagram_auth_error(proc.stdout):
-                        notes.append("gallery-dl")
+                    if is_instagram and _is_instagram_auth_error(proc.stdout):
+                        if notes is not None:
+                            notes.append("gallery-dl")
+                        if cookies:
+                            self._ig_session_refused("gallery-dl")
+                    elif not is_instagram:
+                        self._session_done(cookies, proc.stdout, "gallery-dl")
                     return None
+                if is_instagram:
+                    self._ig_save_cookies(cookies)
+                else:
+                    self._session_done(cookies)
             except Exception as e:
                 logger.warning("gallery-dl failed: %s", e)
+                if not is_instagram:
+                    self._session_done(cookies)
                 return None
 
             files = []
@@ -3566,9 +3985,14 @@ class VideoDownloaderMod(loader.Module):
                 return result
 
         if _url_is(url, "instagram.com", "instagr.am", "threads.net"):
-            # yt-dlp first: it uses cookies.txt and the mobile API, so it is
-            # the least affected by anonymous GraphQL rate limits.
+            # The public embed page needs no login, so public posts never touch
+            # the account session. Logged-in tools come next, one at a time;
+            # once Instagram refuses the session the rest go without cookies.
             notes: list[str] = []
+            if not audio:
+                result = await self._dl_instagram_embed(url, base_name, notes)
+                if result:
+                    return result
             result = await self._dl_instagram_ytdlp(url, base_name, audio, notes)
             if result:
                 return result
@@ -3576,9 +4000,6 @@ class VideoDownloaderMod(loader.Module):
             if result:
                 return result
             if not audio:
-                result = await self._dl_instagram_embed(url, base_name, notes)
-                if result:
-                    return result
                 result = await self._dl_gallery_dl(url, base_name, notes)
                 if result:
                     return result
@@ -3942,11 +4363,19 @@ class VideoDownloaderMod(loader.Module):
         import yt_dlp
 
         opts = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True}
-        cookies = self._download_cookies(url)
+        cookies = self._session_cookies(url)
         if cookies:
             opts["cookiefile"] = cookies
+            headers = self._session_headers(url, cookies)
+            if headers:
+                opts["http_headers"] = headers
         if _is_youtube_url(url):
             opts.update(_js_runtime_opts(self._js_runtime))
+        with contextlib.ExitStack() as stack:
+            stack.callback(self._session_done, cookies)
+            return self._media_info_extract(yt_dlp, opts, url)
+
+    def _media_info_extract(self, yt_dlp, opts: dict, url: str) -> dict | None:
         with yt_dlp.YoutubeDL(opts) as ydl:
             return ydl.extract_info(url, download=False)
 
